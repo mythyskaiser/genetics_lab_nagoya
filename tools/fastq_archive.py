@@ -1,113 +1,80 @@
 #!/usr/bin/env python3
 """Archive paired FASTQ (.fq.gz) as unaligned CRAM 3.1 and prove the round trip is lossless.
 
-A CRAM is kept only if decoding it reproduces both FASTQ files byte for byte
-(SHA-256 of the decompressed text). Source files are never modified or deleted.
-Requires Linux or WSL2, Python 3.8+ and samtools 1.13+.
+Each <prefix>_1.fq.gz / <prefix>_2.fq.gz pair becomes one <prefix>.unaligned.cram.
+The CRAM is kept only if converting it back gives exactly the original FASTQ text
+of both files (SHA-256). Source files are only read, never modified or deleted.
+
+Needs Linux or WSL2, samtools 1.13+ and fastq_recompress.py in the same folder
+(shared helper code). `inspect` needs neither samtools nor Linux.
 """
 
 import argparse
 import hashlib
 import json
 import os
-import random
 import re
 import subprocess
 import sys
 import tempfile
 import threading
-import zlib
+import time
 from datetime import datetime, timezone
 
-VERSION = "1"
+try:
+    from fastq_recompress import Failure, TextDigest, gib, gunzip_chunks, gzip_member, minutes, parallel_map
+    from fastq_recompress import synthetic_fastq, write_json
+except ImportError:
+    sys.exit("fastq_archive.py needs fastq_recompress.py in the same folder")
+
+VERSION = "2"
 CHUNK = 1 << 20
+GZ_BLOCK = 16 << 20
 CRAM_FORMAT = "cram,version=3.1,archive"
-PAIR_RE = re.compile(r"^(?P<prefix>.+)_(?P<mate>[12])\.(?P<ext>fq|fastq)\.gz$")
+PAIR_RE = re.compile(r"^(?P<prefix>.+)_(?P<mate>[12])\.(?P<ext>fq|fastq)\.gz$", re.IGNORECASE)
 SAMPLE_READS = 200_000
+STREAMS = ("1", "2", "0", "s")  # samtools fastq outputs: mate 1, mate 2, unflagged reads, singletons
 
 
-class Failure(Exception):
-    """An expected, user-facing error."""
+class Ticker:
+    """Print the percentage done of a long step at a fixed interval, from a background thread."""
 
+    interval = 60
 
-def gunzip_chunks(path, hashers=()):
-    """Yield the decompressed content of a (possibly multi-member) gzip file.
+    def __init__(self, label, total):
+        self.label, self.total, self.done = label, max(total, 1), 0
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.started = time.monotonic()
+        self.thread = threading.Thread(target=self.run, daemon=True)
 
-    The compressed bytes are fed to `hashers`. Corruption, a CRC mismatch or a
-    truncated stream raises Failure, so a full pass is equivalent to `gzip -t`.
-    """
-    with open(path, "rb") as f:
-        inflater = zlib.decompressobj(31)
-        mid_member = False
-        while True:
-            buf = f.read(CHUNK)
-            if not buf:
-                break
-            for h in hashers:
-                h.update(buf)
-            while buf:
-                try:
-                    out = inflater.decompress(buf)
-                except zlib.error as e:
-                    raise Failure(f"{path}: gzip data is corrupt ({e})") from None
-                mid_member = True
-                if out:
-                    yield out
-                if inflater.eof:
-                    buf = inflater.unused_data
-                    inflater = zlib.decompressobj(31)
-                    mid_member = False
-                else:
-                    buf = b""
-        if mid_member:
-            raise Failure(f"{path}: gzip stream is truncated")
+    def __enter__(self):
+        self.thread.start()
+        return self
 
+    def __exit__(self, *exc):
+        self.stop.set()
+        self.thread.join()
 
-class TextDigest:
-    """SHA-256, byte count and line count of a byte stream."""
+    def add(self, nbytes):
+        with self.lock:
+            self.done += nbytes
 
-    def __init__(self):
-        self.sha = hashlib.sha256()
-        self.nbytes = 0
-        self.nlines = 0
-        self.last = b"\n"
+    def tracker(self):
+        """An object for gunzip_chunks(progress=...), which reports absolute file positions."""
+        ticker, last = self, [0]
 
-    def update(self, data):
-        self.sha.update(data)
-        self.nbytes += len(data)
-        self.nlines += data.count(b"\n")
-        self.last = data[-1:]
+        class Tracker:
+            def update(self, position):
+                ticker.add(position - last[0])
+                last[0] = position
 
-    def result(self):
-        return {"sha256": self.sha.hexdigest(), "bytes": self.nbytes, "lines": self.nlines}
+        return Tracker()
 
-
-def digest_gz(path):
-    """Hash a .fq.gz file and its decompressed FASTQ text in one pass."""
-    md5, sha = hashlib.md5(), hashlib.sha256()
-    text = TextDigest()
-    for chunk in gunzip_chunks(path, (md5, sha)):
-        text.update(chunk)
-    if text.nlines % 4 or text.last != b"\n":
-        raise Failure(f"{path}: {text.nlines} lines, not a whole number of 4-line FASTQ records")
-    st = os.stat(path)
-    return {
-        "file": os.path.basename(path),
-        "bytes": st.st_size,
-        "mtime": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
-        "md5": md5.hexdigest(),
-        "sha256": sha.hexdigest(),
-        "records": text.nlines // 4,
-        "fastq": text.result(),
-    }
-
-
-def sha256_file(path):
-    sha = hashlib.sha256()
-    with open(path, "rb") as f:
-        for buf in iter(lambda: f.read(CHUNK), b""):
-            sha.update(buf)
-    return sha.hexdigest()
+    def run(self):
+        while not self.stop.wait(self.interval):
+            percent = min(99, 100 * self.done // self.total)
+            print(f"      {self.label}: {percent}%  ({minutes(time.monotonic() - self.started)})", flush=True)
 
 
 def run_parallel(funcs):
@@ -121,7 +88,7 @@ def run_parallel(funcs):
         except BaseException as e:  # re-raised in the caller
             errors.append(e)
 
-    threads = [threading.Thread(target=work, args=(i, f)) for i, f in enumerate(funcs)]
+    threads = [threading.Thread(target=work, args=(i, f), daemon=True) for i, f in enumerate(funcs)]
     for t in threads:
         t.start()
     for t in threads:
@@ -146,7 +113,7 @@ def sample_stats(path, mate, limit=SAMPLE_READS):
 
     suffix = b"/" + mate.encode()
     quals, bases, lengths, names = set(), set(), set(), []
-    flags = {"comment": 0, "suffix": 0, "plus": 0, "length": 0, "header": 0, "crlf": 0}
+    flags = {"crlf": 0, "header": 0, "comment": 0, "suffix": 0, "plus": 0, "length": 0}
     for i in range(0, len(lines), 4):
         head, seq, plus, qual = lines[i : i + 4]
         flags["crlf"] += head.endswith(b"\r")
@@ -184,6 +151,8 @@ def sample_stats(path, mate, limit=SAMPLE_READS):
 
 
 def samtools_version():
+    if os.name == "nt":
+        raise Failure("this command needs samtools, which does not run on Windows itself; run it inside WSL2 (Ubuntu)")
     try:
         out = subprocess.run(["samtools", "--version"], capture_output=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError):
@@ -195,35 +164,107 @@ def samtools_version():
     return f"{lines[0]} / {lines[1]}"
 
 
-def decode_cram(cram, threads):
-    """Decode a CRAM with `samtools fastq -N` and digest its four output streams.
+def source_info(path, md5, sha, text):
+    stat = os.stat(path)
+    return {
+        "file": os.path.basename(path),
+        "bytes": stat.st_size,
+        "mtime": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds"),
+        "md5": md5.hexdigest(),
+        "sha256": sha.hexdigest(),
+        "records": text.nlines // 4,
+        "fastq": text.result(),
+    }
 
-    Keys: '1' and '2' are the mate files, '0' and 's' are reads samtools could
-    not assign to a mate; a faithful archive leaves those two empty.
+
+def digest_gz(path, ticker=None):
+    """Hash a .fq.gz file and its decompressed FASTQ text in one pass (also proves the gzip is intact)."""
+    md5, sha, text = hashlib.md5(), hashlib.sha256(), TextDigest()
+    for chunk in gunzip_chunks(path, (md5, sha), ticker.tracker() if ticker else None):
+        text.update(chunk)
+    return source_info(path, md5, sha, text)
+
+
+def encode_pair(r1, r2, cram, jobs, ticker):
+    """Stream both FASTQ files into `samtools import`, hashing them on the way; return their digests."""
+    pipes = [os.pipe(), os.pipe()]
+    cmd = ["samtools", "import", "-@", str(jobs), "-1", f"/dev/fd/{pipes[0][0]}", "-2", f"/dev/fd/{pipes[1][0]}"]
+    cmd += ["-O", CRAM_FORMAT, "-o", cram]
+    proc = subprocess.Popen(cmd, pass_fds=[rfd for rfd, _ in pipes], stderr=subprocess.PIPE)
+    for rfd, _ in pipes:
+        os.close(rfd)
+    results, errors = [None, None], []
+
+    def feed(i, path, wfd):
+        md5, sha, text = hashlib.md5(), hashlib.sha256(), TextDigest()
+        try:
+            with os.fdopen(wfd, "wb") as pipe:
+                for chunk in gunzip_chunks(path, (md5, sha), ticker.tracker()):
+                    text.update(chunk)
+                    pipe.write(chunk)
+            results[i] = source_info(path, md5, sha, text)
+        except BrokenPipeError:
+            pass  # samtools stopped reading; its own error message is reported below
+        except BaseException as e:
+            errors.append(e)
+            proc.kill()
+
+    feeders = [threading.Thread(target=feed, args=(i, path, wfd), daemon=True) for i, (path, (_, wfd)) in enumerate(zip((r1, r2), pipes))]
+    for t in feeders:
+        t.start()
+    try:
+        stderr = proc.communicate()[1].decode(errors="replace")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    for t in feeders:
+        t.join()
+    if errors:
+        raise errors[0]
+    if proc.returncode or None in results:
+        raise Failure(f"samtools import failed for {os.path.basename(r1)} (exit {proc.returncode}): {stderr.strip()}")
+    return results
+
+
+def decode_cram(cram, jobs, consumers):
+    """Run `samtools fastq -N` on a CRAM and hand each output stream to consumers[key](chunks).
+
+    Returns {key: consumer result} for the four streams in STREAMS.
     """
-    pipes = {key: os.pipe() for key in ("1", "2", "0", "s")}
-    cmd = ["samtools", "fastq", "-@", str(threads), "-N"]
+    pipes = {key: os.pipe() for key in STREAMS}
+    cmd = ["samtools", "fastq", "-@", str(jobs), "-N"]
     for key, (_, wfd) in pipes.items():
         cmd += ["-" + key, f"/dev/fd/{wfd}"]
     cmd.append(cram)
-    proc = subprocess.Popen(
-        cmd, pass_fds=[w for _, w in pipes.values()], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
-    )
+    proc = subprocess.Popen(cmd, pass_fds=[wfd for _, wfd in pipes.values()], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     for _, wfd in pipes.values():
         os.close(wfd)
 
-    def reader(rfd):
-        digest = TextDigest()
+    def consume(key, rfd):
         with os.fdopen(rfd, "rb", buffering=0) as f:
-            for buf in iter(lambda: f.read(CHUNK), b""):
-                digest.update(buf)
-        return digest.result()
+            return consumers[key](iter(lambda: f.read(CHUNK), b""))
 
-    readers = [lambda rfd=rfd: reader(rfd) for rfd, _ in pipes.values()]
-    results = run_parallel(readers + [proc.communicate])
+    try:
+        results = run_parallel([lambda k=k, r=r: consume(k, r) for k, (r, _) in pipes.items()] + [proc.communicate])
+    finally:
+        if proc.poll() is None:
+            proc.kill()
     if proc.returncode:
         raise Failure(f"samtools fastq failed (exit {proc.returncode}):\n{results[-1][1].decode(errors='replace')}")
-    return dict(zip(pipes, results[:4]))
+    return dict(zip(pipes, results[:-1]))
+
+
+def digest_stream(chunks, ticker):
+    text = TextDigest()
+    for buf in chunks:
+        text.update(buf)
+        ticker.add(len(buf))
+    return text.result()
+
+
+def digest_cram(cram, jobs, ticker):
+    """Convert a CRAM back to FASTQ in memory and return the digest of each output stream."""
+    return decode_cram(cram, jobs, {key: lambda chunks: digest_stream(chunks, ticker) for key in STREAMS})
 
 
 def roundtrip_errors(decoded, expected):
@@ -232,212 +273,279 @@ def roundtrip_errors(decoded, expected):
     for key in ("1", "2"):
         if decoded[key] != expected[key]:
             errors.append(
-                f"mate {key}: decoded sha256 {decoded[key]['sha256'][:16]}… ({decoded[key]['bytes']} bytes), "
-                f"expected {expected[key]['sha256'][:16]}… ({expected[key]['bytes']} bytes)"
+                f"file _{key}: restored text has sha256 {decoded[key]['sha256'][:16]}... ({decoded[key]['bytes']} bytes), "
+                f"the original has {expected[key]['sha256'][:16]}... ({expected[key]['bytes']} bytes)"
             )
-    for key, label in (("0", "unflagged"), ("s", "singleton")):
+    for key, label in (("0", "unflagged"), ("s", "unpaired")):
         if decoded[key]["bytes"]:
-            errors.append(f"{decoded[key]['lines'] // 4} {label} reads were written outside the mate files")
+            errors.append(f"{decoded[key]['lines'] // 4} {label} reads came out outside the two mate files")
     return errors
 
 
-def split_pair_name(path):
-    m = PAIR_RE.match(os.path.basename(path))
-    if not m:
-        raise Failure(f"{path}: expected a name like <prefix>_1.fq.gz or <prefix>_2.fq.gz")
-    return m.group("prefix"), m.group("mate"), m.group("ext")
+def sha256_file(path):
+    sha = hashlib.sha256()
+    with open(path, "rb") as f:
+        for buf in iter(lambda: f.read(CHUNK), b""):
+            sha.update(buf)
+    return sha.hexdigest()
 
 
-def mate_path(r1):
-    prefix, mate, ext = split_pair_name(r1)
-    if mate != "1":
-        raise Failure(f"{r1}: give the _1 file (the _2 file is found automatically)")
-    return os.path.join(os.path.dirname(r1), f"{prefix}_2.{ext}.gz")
+def find_pairs(source):
+    """Map prefix -> {mate: path} for a folder, or for the pair that a single file belongs to."""
+    if os.path.isdir(source):
+        directory, names = source, sorted(os.listdir(source))
+    elif os.path.isfile(source):
+        directory, name = os.path.split(source)
+        m = PAIR_RE.match(name)
+        if not m:
+            raise Failure(f"{source}: expected a name like <prefix>_1.fq.gz or <prefix>_2.fq.gz")
+        ext = name[m.end("mate") :]
+        names = [n for n in (f"{m.group('prefix')}_{mate}{ext}" for mate in "12") if os.path.exists(os.path.join(directory, n))]
+    else:
+        raise Failure(f"{source}: not found")
+    pairs = {}
+    for name in names:
+        m = PAIR_RE.match(name)
+        if m:
+            pairs.setdefault(m.group("prefix"), {})[m.group("mate")] = os.path.join(directory, name)
+    if not pairs:
+        raise Failure(f"{source}: no *_1.fq.gz / *_2.fq.gz files found")
+    return pairs
 
 
-def gib(nbytes):
-    if nbytes < 2**30:
-        return f"{nbytes / 2**20:.1f} MiB"
-    return f"{nbytes / 2**30:.2f} GiB"
+def list_crams(target):
+    if os.path.isdir(target):
+        crams = sorted(os.path.join(target, n) for n in os.listdir(target) if n.endswith(".cram"))
+        if not crams:
+            raise Failure(f"{target}: no .cram files found")
+        return crams
+    if not os.path.isfile(target):
+        raise Failure(f"{target}: not found")
+    return [target]
 
 
-def write_json(path, data):
-    tmp = path + ".partial"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp, path)
+def run_all(items, action, noun):
+    """Run action(item) for every item, reporting failures without stopping; return an exit code."""
+    failed = 0
+    for item in items:
+        try:
+            action(item)
+        except Failure as e:
+            failed += 1
+            print(f"ERROR     {e}", file=sys.stderr, flush=True)
+    if failed:
+        print(f"{failed} of {len(items)} {noun}(s) FAILED", file=sys.stderr)
+    return 1 if failed else 0
 
 
-def cmd_pack(args):
-    r1 = args.r1
-    r2 = args.r2 or mate_path(r1)
-    for path in (r1, r2):
-        if not os.path.isfile(path):
-            raise Failure(f"{path}: file not found")
-    prefix = split_pair_name(r1)[0]
-    os.makedirs(args.outdir, exist_ok=True)
-    cram = os.path.join(args.outdir, prefix + ".unaligned.cram")
-    manifest = cram + ".json"
-    if os.path.exists(cram) and os.path.exists(manifest) and not args.overwrite:
-        print(f"SKIP  {cram} already exists with a manifest")
-        return 0
+def load_manifest(cram):
+    path = cram + ".json"
+    if not os.path.exists(path):
+        raise Failure(f"{path}: manifest not found (the CRAM can still be converted with: samtools fastq -N -1 out_1.fq.gz -2 out_2.fq.gz file.cram)")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def pack_pair(r1, r2, outdir, jobs, force=False, overwrite=False):
+    """Convert one FASTQ pair to a verified CRAM; return its manifest, or None if already done."""
+    prefix = PAIR_RE.match(os.path.basename(r1)).group("prefix")
+    cram = os.path.join(outdir, prefix + ".unaligned.cram")
+    if os.path.exists(cram) and not overwrite:
+        if os.path.exists(cram + ".json"):
+            print(f"SKIP      {cram} already exists with a manifest")
+            return None
+        raise Failure(f"{cram} exists but has no manifest; remove it or use --overwrite")
     samtools = samtools_version()
+    started = time.monotonic()
+    source_bytes = os.path.getsize(r1) + os.path.getsize(r2)
+    print(f"PACKING   {prefix}: two files, {gib(source_bytes)}, {jobs} threads", flush=True)
 
-    print(f"[1/4] checking a sample of reads in {prefix}")
-    (stats1, problems1), (stats2, problems2) = run_parallel(
-        [lambda: sample_stats(r1, "1"), lambda: sample_stats(r2, "2")]
-    )
+    print("  [1/3] checking a sample of reads", flush=True)
+    (stats1, problems1), (stats2, problems2) = run_parallel([lambda: sample_stats(r1, "1"), lambda: sample_stats(r2, "2")])
     problems = [f"{os.path.basename(p)}: {msg}" for p, msgs in ((r1, problems1), (r2, problems2)) for msg in msgs]
     if stats1["names"] != stats2["names"]:
         problems.append("read names of the two files do not match in the sampled reads")
-    if problems and not args.force:
+    if problems and not force:
         raise Failure(
-            "the files contain features that CRAM does not store, so the round trip would not be exact:\n  "
-            + "\n  ".join(problems)
-            + "\nNothing was written. Use --force to try anyway; the round-trip check still decides."
+            f"{prefix}: the files contain things that CRAM does not store, so the FASTQ could not be restored exactly:\n    "
+            + "\n    ".join(problems)
+            + "\n    Nothing was written. Use fastq_recompress.py for these files (it keeps any text), "
+            "or --force to try anyway; the round-trip check still decides."
         )
 
-    print("[2/4] hashing the original files and their decompressed content")
-    src1, src2 = run_parallel([lambda: digest_gz(r1), lambda: digest_gz(r2)])
-    if src1["records"] != src2["records"]:
-        raise Failure(f"the mates have different numbers of reads: {src1['records']} vs {src2['records']}")
-
-    print(f"[3/4] writing CRAM 3.1 ({src1['records']} read pairs)")
     partial = cram + ".partial"
-    encode = ["samtools", "import", "-@", str(args.threads), "-1", r1, "-2", r2, "-O", CRAM_FORMAT, "-o", partial]
     try:
-        done = subprocess.run(encode, stderr=subprocess.PIPE)
-        if done.returncode:
-            raise Failure(f"samtools import failed (exit {done.returncode}):\n{done.stderr.decode(errors='replace')}")
+        print("  [2/3] writing CRAM 3.1 with samtools", flush=True)
+        with Ticker("writing CRAM", source_bytes) as ticker:
+            src1, src2 = encode_pair(r1, r2, partial, jobs, ticker)
+        if src1["records"] != src2["records"]:
+            raise Failure(f"{prefix}: the two files have different numbers of reads: {src1['records']} and {src2['records']}")
 
-        print("[4/4] decoding the CRAM and comparing with the originals")
+        print("  [3/3] converting the CRAM back to FASTQ and comparing with the originals", flush=True)
         expected = {"1": src1["fastq"], "2": src2["fastq"]}
-        errors = roundtrip_errors(decode_cram(partial, args.threads), expected)
+        with Ticker("comparing", src1["fastq"]["bytes"] + src2["fastq"]["bytes"]) as ticker:
+            errors = roundtrip_errors(digest_cram(partial, jobs, ticker), expected)
         if errors:
-            raise Failure("ROUND TRIP FAILED, the CRAM was discarded:\n  " + "\n  ".join(errors))
+            raise Failure(f"ROUND TRIP FAILED for {prefix}, the CRAM was discarded:\n    " + "\n    ".join(errors))
         cram_info = {"file": os.path.basename(cram), "bytes": os.path.getsize(partial), "sha256": sha256_file(partial)}
         os.replace(partial, cram)
     finally:
         if os.path.exists(partial):
             os.remove(partial)
 
-    write_json(
-        manifest,
-        {
-            "tool": f"fastq_archive.py {VERSION}",
-            "status": "VERIFIED",
-            "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "samtools": samtools,
-            "encode_options": CRAM_FORMAT,
-            "restore_command": "samtools fastq -N -1 <out_1.fq.gz> -2 <out_2.fq.gz> <cram>",
-            "cram": cram_info,
-            "source": {"1": src1, "2": src2},
-        },
-    )
-    before = src1["bytes"] + src2["bytes"]
+    manifest = {
+        "tool": f"fastq_archive.py {VERSION}",
+        "status": "VERIFIED",
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "samtools": samtools,
+        "encode_options": CRAM_FORMAT,
+        "restore": "samtools fastq -N -1 <out_1.fq.gz> -2 <out_2.fq.gz> <cram>; the SHA-256 of each decompressed "
+        "file must equal source.N.fastq.sha256",
+        "cram": cram_info,
+        "source": {"1": src1, "2": src2},
+        "seconds": round(time.monotonic() - started),
+    }
+    write_json(cram + ".json", manifest)
     print(
         f"VERIFIED  {cram}\n"
-        f"  originals {gib(before)} -> CRAM {gib(cram_info['bytes'])} "
-        f"({100 * cram_info['bytes'] / before:.1f}% of the .fq.gz size)\n"
-        f"  manifest  {manifest}\n"
-        "  The original files were not touched."
+        f"    {gib(source_bytes)} -> {gib(cram_info['bytes'])} ({100 * cram_info['bytes'] / source_bytes:.1f}% of the .fq.gz size), "
+        f"{src1['records']} read pairs, {minutes(manifest['seconds'])}",
+        flush=True,
     )
-    return 0
+    return manifest
 
 
-def load_manifest(cram):
-    path = cram + ".json"
-    if not os.path.exists(path):
-        raise Failure(f"{path}: manifest not found")
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
+def verify_cram(cram, jobs):
+    samtools_version()
+    manifest = load_manifest(cram)
+    print(f"VERIFYING {cram}", flush=True)
+    expected = {key: manifest["source"][key]["fastq"] for key in ("1", "2")}
+    with Ticker("comparing", expected["1"]["bytes"] + expected["2"]["bytes"]) as ticker:
+        changed = sha256_file(cram) != manifest["cram"]["sha256"]
+        try:
+            errors = roundtrip_errors(digest_cram(cram, jobs, ticker), expected)
+        except Failure as e:
+            errors = [str(e)]
+    if changed:
+        errors.insert(0, "the CRAM file has changed since it was written (SHA-256 differs)")
+    if errors:
+        raise Failure(f"VERIFICATION FAILED  {cram}\n    " + "\n    ".join(errors))
+    print(f"OK        {cram} converts back to the original FASTQ text ({manifest['source']['1']['records']} read pairs)", flush=True)
+
+
+def unpack_cram(cram, outdir, jobs):
+    samtools_version()
+    manifest = load_manifest(cram)
+    os.makedirs(outdir, exist_ok=True)
+    finals = {key: os.path.join(outdir, manifest["source"][key]["file"]) for key in ("1", "2")}
+    for final in finals.values():
+        if os.path.exists(final):
+            raise Failure(f"{final} already exists; refusing to overwrite")
+    expected = {key: manifest["source"][key]["fastq"] for key in ("1", "2")}
+    total = expected["1"]["bytes"] + expected["2"]["bytes"]
+    print(f"RESTORING {cram}", flush=True)
+
+    def write_gz(chunks, path, ticker):
+        text = TextDigest()
+
+        def blocks():
+            buf = bytearray()
+            for chunk in chunks:
+                text.update(chunk)
+                ticker.add(len(chunk))
+                buf += chunk
+                if len(buf) >= GZ_BLOCK:
+                    yield bytes(buf)
+                    buf.clear()
+            if buf or not text.nbytes:
+                yield bytes(buf)
+
+        with open(path, "wb") as out:
+            for member in parallel_map(gzip_member, blocks(), max(1, jobs // 2)):
+                out.write(member)
+        return text.result()
+
+    partials = {key: final + ".partial" for key, final in finals.items()}
+    try:
+        with Ticker("restoring", total) as ticker:
+            consumers = {key: lambda chunks, key=key: write_gz(chunks, partials[key], ticker) for key in ("1", "2")}
+            consumers.update({key: lambda chunks: digest_stream(chunks, ticker) for key in ("0", "s")})
+            errors = roundtrip_errors(decode_cram(cram, jobs, consumers), expected)
+        if not errors:
+            with Ticker("re-reading the restored files", sum(os.path.getsize(p) for p in partials.values())) as ticker:
+                written = run_parallel([lambda p=p: digest_gz(p, ticker) for p in partials.values()])
+            errors = [f"file _{key}: the written .gz does not read back correctly" for key, info in zip(partials, written) if info["fastq"] != expected[key]]
+        if errors:
+            raise Failure(f"RESTORE FAILED  {cram}; nothing was kept:\n    " + "\n    ".join(errors))
+        for key in partials:
+            os.replace(partials[key], finals[key])
+    finally:
+        for partial in partials.values():
+            if os.path.exists(partial):
+                os.remove(partial)
+    print("RESTORED  the same FASTQ text as the originals (the .gz bytes themselves differ):", flush=True)
+    for final in finals.values():
+        print(f"    {final}", flush=True)
+
+
+def cmd_pack(args):
+    pairs = find_pairs(args.source)
+    os.makedirs(args.outdir, exist_ok=True)
+    done = []
+
+    def action(prefix):
+        mates = pairs[prefix]
+        if len(mates) < 2:
+            raise Failure(f"{prefix}: the _{'2' if '1' in mates else '1'} file is missing, so this pair cannot be archived")
+        manifest = pack_pair(mates["1"], mates["2"], args.outdir, args.jobs, args.force, args.overwrite)
+        if manifest:
+            done.append(manifest)
+
+    code = run_all(sorted(pairs), action, "pair")
+    if len(done) > 1:
+        before = sum(m["source"][key]["bytes"] for m in done for key in ("1", "2"))
+        after = sum(m["cram"]["bytes"] for m in done)
+        print(f"TOTAL     {len(done)} pairs, {gib(before)} -> {gib(after)} ({100 * after / before:.1f}% of the .fq.gz size)")
+    if done:
+        print("The original files were not touched.")
+    return code
 
 
 def cmd_verify(args):
-    samtools_version()
-    manifest = load_manifest(args.cram)
-    errors = []
-    if sha256_file(args.cram) != manifest["cram"]["sha256"]:
-        errors.append("the CRAM file itself has changed since it was written (SHA-256 differs)")
-    expected = {key: manifest["source"][key]["fastq"] for key in ("1", "2")}
-    try:
-        errors += roundtrip_errors(decode_cram(args.cram, args.threads), expected)
-    except Failure as e:
-        errors.append(str(e))
-    if errors:
-        raise Failure(f"VERIFICATION FAILED  {args.cram}\n  " + "\n  ".join(errors))
-    print(f"OK  {args.cram} decodes to the original FASTQ content ({manifest['source']['1']['records']} read pairs)")
-    return 0
+    return run_all(list_crams(args.cram), lambda cram: verify_cram(cram, args.jobs), "file")
 
 
 def cmd_unpack(args):
-    samtools_version()
-    manifest = load_manifest(args.cram)
-    os.makedirs(args.outdir, exist_ok=True)
-    outputs = {}
-    for key in ("1", "2"):
-        prefix, _, ext = split_pair_name(manifest["source"][key]["file"])
-        final = os.path.join(args.outdir, f"{prefix}_{key}.{ext}.gz")
-        if os.path.exists(final):
-            raise Failure(f"{final} already exists; refusing to overwrite")
-        outputs[key] = (os.path.join(args.outdir, f"{prefix}_{key}.partial.{ext}.gz"), final)
-    cmd = ["samtools", "fastq", "-@", str(args.threads), "-N", "-0", "/dev/null", "-s", "/dev/null"]
-    cmd += ["-1", outputs["1"][0], "-2", outputs["2"][0], args.cram]
-    try:
-        done = subprocess.run(cmd, stderr=subprocess.PIPE)
-        if done.returncode:
-            raise Failure(f"samtools fastq failed (exit {done.returncode}):\n{done.stderr.decode(errors='replace')}")
-        restored = run_parallel([lambda: digest_gz(outputs["1"][0]), lambda: digest_gz(outputs["2"][0])])
-        for key, info in zip(("1", "2"), restored):
-            if info["fastq"] != manifest["source"][key]["fastq"]:
-                raise Failure(f"RESTORE FAILED: mate {key} does not match the manifest; nothing was kept")
-        for partial, final in outputs.values():
-            os.replace(partial, final)
-    finally:
-        for partial, _ in outputs.values():
-            if os.path.exists(partial):
-                os.remove(partial)
-    print("RESTORED  content identical to the originals (the .gz bytes differ, the FASTQ text does not):")
-    for _, final in outputs.values():
-        print(f"  {final}")
-    return 0
+    return run_all(list_crams(args.cram), lambda cram: unpack_cram(cram, args.outdir, args.jobs), "file")
 
 
 def cmd_inspect(args):
-    files = {}
-    for name in sorted(os.listdir(args.directory)):
-        m = PAIR_RE.match(name)
-        if m:
-            files.setdefault(m.group("prefix"), {})[m.group("mate")] = os.path.join(args.directory, name)
-    if not files:
-        raise Failure(f"{args.directory}: no *_1.fq.gz / *_2.fq.gz files found")
+    pairs = find_pairs(args.directory)
     warnings = 0
-    for prefix, mates in files.items():
+    for prefix, mates in sorted(pairs.items()):
         print(f"\n{prefix}")
         full = {}
         for mate in ("1", "2"):
             path = mates.get(mate)
             if not path:
-                print(f"  _{mate}  MISSING: this flow cell has no _{mate} file")
+                print(f"  _{mate}  MISSING: there is no _{mate} file for this pair")
                 warnings += 1
                 continue
-            st = os.stat(path)
-            modified = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
-            print(f"  _{mate}  {gib(st.st_size)}  modified {modified}")
+            stat = os.stat(path)
+            print(f"  _{mate}  {gib(stat.st_size)}  modified {datetime.fromtimestamp(stat.st_mtime):%Y-%m-%d %H:%M}")
             try:
                 stats, problems = sample_stats(path, mate)
                 low, high = stats["read_length"]
-                length = str(low) if low == high else f"{low}-{high}"
                 print(
-                    f"      first {stats['reads']} reads: length {length}, bases {stats['bases']}, "
+                    f"      first {stats['reads']} reads: length {low if low == high else f'{low}-{high}'}, bases {stats['bases']}, "
                     f"{stats['quality_symbols']} distinct quality symbols (Phred {stats['phred'][0]}-{stats['phred'][1]})"
                 )
                 for problem in problems:
                     print(f"      NOT STORABLE IN CRAM: {problem}")
                     warnings += 1
                 if args.full:
-                    full[mate] = digest_gz(path)
+                    with Ticker(f"reading _{mate}", stat.st_size) as ticker:
+                        full[mate] = digest_gz(path, ticker)
                     print(f"      gzip intact, {full[mate]['records']} reads, md5 {full[mate]['md5']}")
             except Failure as e:
                 print(f"      ERROR: {e}")
@@ -450,100 +558,114 @@ def cmd_inspect(args):
         if len(full) == 2 and full["1"]["records"] != full["2"]["records"]:
             print("  ERROR: the two files contain different numbers of reads")
             warnings += 1
-    print(f"\n{len(files)} flow cell(s), {warnings} warning(s)")
+    print(f"\n{len(pairs)} pair(s), {warnings} warning(s)")
     return 1 if warnings else 0
 
 
-def write_synthetic_pair(directory, prefix, pairs, lowercase_in_r2=False):
-    """Write a small MGI-style FASTQ pair for the self-test."""
-    rng = random.Random(1)
-    quality = "".join(chr(33 + q) for q in range(2, 42))
-    paths = [os.path.join(directory, f"{prefix}_{mate}.fq.gz") for mate in (1, 2)]
-    texts = [[], []]
-    for i in range(pairs):
-        name = f"@E100000000L1C{1 + i // 1000:03d}R{1 + i % 1000:03d}{i:07d}"
-        for mate in (0, 1):
-            seq = "".join(rng.choice("ACGT") if rng.random() > 0.002 else "N" for _ in range(150))
-            if lowercase_in_r2 and mate == 1 and i == pairs - 1:
-                seq = seq.lower()
-            qual = "".join(rng.choice(quality) for _ in range(150))
-            texts[mate].append(f"{name}/{mate + 1}\n{seq}\n+\n{qual}\n")
-    for path, text in zip(paths, texts):
-        half = len(text) // 2
-        with open(path, "wb") as f:  # two gzip members, as produced by block-compressing tools
-            for part in (text[:half], text[half:]):
-                compressor = zlib.compressobj(6, zlib.DEFLATED, 31)
-                f.write(compressor.compress("".join(part).encode()) + compressor.flush())
-    return paths
-
-
 def cmd_selftest(args):
-    with tempfile.TemporaryDirectory() as tmp:
-        src, out, back = (os.path.join(tmp, d) for d in ("src", "out", "back"))
-        os.mkdir(src)
-        r1, r2 = write_synthetic_pair(src, "SELFTEST_E100000000_L01_1", 3000)
-        pack = argparse.Namespace(r1=r1, r2=None, outdir=out, threads=args.threads, overwrite=False, force=False)
-        cmd_pack(pack)
-        cram = os.path.join(out, "SELFTEST_E100000000_L01_1.unaligned.cram")
-        cmd_verify(argparse.Namespace(cram=cram, threads=args.threads))
-        cmd_unpack(argparse.Namespace(cram=cram, outdir=back, threads=args.threads))
-        for original in (r1, r2):
-            restored = os.path.join(back, os.path.basename(original))
-            if digest_gz(original)["fastq"] != digest_gz(restored)["fastq"]:
-                raise Failure("SELFTEST FAILED: restored FASTQ differs from the original")
+    def write_pair(directory, prefix, texts):
+        paths = [os.path.join(directory, f"{prefix}_{mate}.fq.gz") for mate in (1, 2)]
+        for path, text in zip(paths, texts):
+            half = len(text) // 2
+            with open(path, "wb") as f:  # two gzip members, like block-compressed files
+                f.write(gzip_member(text[:half]) + gzip_member(text[half:]))
+        return paths
 
-        bad1, _ = write_synthetic_pair(src, "SELFTEST_E100000000_L01_2", 3000, lowercase_in_r2=True)
-        pack.r1, pack.force = bad1, True
+    def expect_failure(what, needle, func):
         try:
-            cmd_pack(pack)
+            func()
         except Failure as e:
-            if "ROUND TRIP FAILED" not in str(e):
+            if needle not in str(e):
                 raise
+            print(f"  (expected) {what} was rejected")
         else:
-            raise Failure("SELFTEST FAILED: a lossy round trip was not detected")
-        if os.path.exists(os.path.join(out, "SELFTEST_E100000000_L01_2.unaligned.cram")):
-            raise Failure("SELFTEST FAILED: a CRAM that failed verification was kept")
-    print("\nSELFTEST PASSED: exact round trip confirmed, and a deliberately lossy case was rejected")
+            raise Failure(f"SELFTEST FAILED: {what} was not detected")
+
+    good = [synthetic_fastq(4000, 1), synthetic_fastq(4000, 2)]
+    with tempfile.TemporaryDirectory() as tmp:
+        src, out, back = (os.path.join(tmp, d) for d in ("исходные файлы", "out", "back"))
+        os.mkdir(src)
+        os.mkdir(out)
+
+        r1, r2 = write_pair(src, "SELFTEST_A", good)
+        pack_pair(r1, r2, out, args.jobs)
+        cram = os.path.join(out, "SELFTEST_A.unaligned.cram")
+        verify_cram(cram, args.jobs)
+        unpack_cram(cram, back, args.jobs)
+        for original, text in zip((r1, r2), good):
+            if b"".join(gunzip_chunks(os.path.join(back, os.path.basename(original)))) != text:
+                raise Failure("SELFTEST FAILED: the restored FASTQ differs from the original")
+
+        lines = good[1].split(b"\n")
+        lines[-4] = lines[-4].lower()  # last read of file 2 in lower case: CRAM would turn it into upper case
+        r1, r2 = write_pair(src, "SELFTEST_B", [good[0], b"\n".join(lines)])
+        expect_failure("a file that CRAM cannot reproduce exactly", "ROUND TRIP FAILED", lambda: pack_pair(r1, r2, out, args.jobs, force=True))
+        if os.path.exists(os.path.join(out, "SELFTEST_B.unaligned.cram")):
+            raise Failure("SELFTEST FAILED: a CRAM that failed the check was kept")
+
+        r1, r2 = write_pair(src, "SELFTEST_C", [good[0].replace(b"/1\n", b"/1 comment\n", 1), good[1]])
+        expect_failure("a read name with a comment", "CRAM does not store", lambda: pack_pair(r1, r2, out, args.jobs))
+
+        r1, r2 = write_pair(src, "SELFTEST_D", [good[0], good[1][: good[1].rindex(b"@E1")]])
+        expect_failure("a pair with unequal numbers of reads", "", lambda: pack_pair(r1, r2, out, args.jobs))
+
+        with open(cram, "r+b") as f:  # flip one bit in the middle of the CRAM
+            f.seek(os.path.getsize(cram) // 2)
+            byte = f.read(1)
+            f.seek(-1, os.SEEK_CUR)
+            f.write(bytes([byte[0] ^ 1]))
+        expect_failure("a damaged CRAM", "VERIFICATION FAILED", lambda: verify_cram(cram, args.jobs))
+    print("\nSELFTEST PASSED: exact round trip through CRAM, and every damaged or unsuitable case was rejected")
     return 0
 
 
 def main():
-    default_threads = min(8, os.cpu_count() or 1)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+        sys.stderr.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
 
     def add(name, func, help_text):
         p = sub.add_parser(name, help=help_text)
         p.set_defaults(func=func)
-        p.add_argument("-@", "--threads", type=int, default=default_threads, help="samtools threads")
+        p.add_argument("-j", "--jobs", type=int, default=min(8, os.cpu_count() or 1), help="threads (default: %(default)s)")
+        p.add_argument("--progress-seconds", type=float, default=60, help="how often to print the percentage (default: %(default)s)")
         return p
 
-    p = add("inspect", cmd_inspect, "report pairs, missing mates and file properties in a folder (read-only)")
+    p = add("pack", cmd_pack, "convert a FASTQ pair, or every pair in a folder, to verified CRAM")
+    p.add_argument("source", help="one file of a pair (*_1.fq.gz or *_2.fq.gz) or a folder")
+    p.add_argument("-o", "--outdir", required=True, help="folder for the CRAM files and their manifests")
+    p.add_argument("--overwrite", action="store_true", help="replace existing CRAM files")
+    p.add_argument("--force", action="store_true", help="try the conversion even if the sample check finds problems")
+
+    p = add("verify", cmd_verify, "convert CRAM files back to FASTQ again and compare with their manifests")
+    p.add_argument("cram", help="a .cram file or a folder containing them")
+
+    p = add("unpack", cmd_unpack, "restore the FASTQ pair from CRAM files and check it against the manifests")
+    p.add_argument("cram", help="a .cram file or a folder containing them")
+    p.add_argument("-o", "--outdir", required=True)
+
+    p = add("inspect", cmd_inspect, "report pairs, missing files and file properties in a folder (read-only)")
     p.add_argument("directory")
     p.add_argument("--full", action="store_true", help="also read every file completely: gzip integrity, read counts, MD5")
-
-    p = add("pack", cmd_pack, "convert one FASTQ pair to a verified unaligned CRAM 3.1")
-    p.add_argument("r1", help="the _1.fq.gz file")
-    p.add_argument("r2", nargs="?", help="the _2.fq.gz file (default: derived from r1)")
-    p.add_argument("-o", "--outdir", required=True, help="folder for the CRAM and its manifest")
-    p.add_argument("--overwrite", action="store_true", help="replace an existing CRAM")
-    p.add_argument("--force", action="store_true", help="attempt the conversion even if the sample check finds problems")
-
-    p = add("verify", cmd_verify, "re-decode a CRAM and compare it with its manifest")
-    p.add_argument("cram")
-
-    p = add("unpack", cmd_unpack, "restore the FASTQ pair from a CRAM and check it against the manifest")
-    p.add_argument("cram")
-    p.add_argument("-o", "--outdir", required=True)
 
     add("selftest", cmd_selftest, "check this installation on small synthetic data")
 
     args = parser.parse_args()
+    if args.jobs < 1 or args.progress_seconds <= 0:
+        parser.error("--jobs and --progress-seconds must be positive")
+    Ticker.interval = args.progress_seconds
     try:
         return args.func(args)
     except Failure as e:
-        print(f"ERROR: {e}", file=sys.stderr)
+        print(f"ERROR     {e}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("\nInterrupted; unfinished output was removed.", file=sys.stderr)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(130)  # do not wait for worker threads
 
 
 if __name__ == "__main__":

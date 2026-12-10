@@ -17,6 +17,7 @@ import signal
 import sys
 import time
 
+sys.dont_write_bytecode = True   # leave no __pycache__ in the scripts folder
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from progress import fit, join_all  # noqa: E402
 

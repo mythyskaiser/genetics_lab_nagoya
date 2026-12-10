@@ -49,7 +49,9 @@ fi
 
 mkdir -p "$OUT" || { echo "Cannot create $OUT" >&2; exit 1; }
 OUT=$(cd "$OUT" && pwd)
-TMP=$(mktemp -d "$OUT/tmp.XXXXXX")
+# Work files are small, and named pipes cannot be created on Windows drives
+# mounted in WSL (/mnt/c, /mnt/d), so they live on the Linux side.
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/inspect.XXXXXX") || { echo "Cannot create a work directory in ${TMPDIR:-/tmp}" >&2; exit 1; }
 trap 'rm -rf "$TMP"' EXIT
 REPORT="$OUT/report.txt"
 : > "$REPORT"

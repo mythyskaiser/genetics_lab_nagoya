@@ -18,6 +18,7 @@
 #   --bam-reads N     BAM records to sample             (default: 1000000)
 
 set -uo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/path.sh"
 export LC_ALL=C
 
 FASTQ_DIR=""

@@ -17,6 +17,7 @@
 # gzip output depends on the program and settings that wrote it.
 
 set -uo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/path.sh"
 export LC_ALL=C
 export REF_PATH=/nonexistent
 export REF_CACHE=

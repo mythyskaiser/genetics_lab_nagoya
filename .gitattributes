@@ -1,0 +1,4 @@
+# Shell and Python scripts must keep Unix line endings, also when the
+# repository is checked out on Windows.
+*.sh text eol=lf
+*.py text eol=lf

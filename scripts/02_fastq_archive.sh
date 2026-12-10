@@ -31,6 +31,7 @@
 #   --bench-pairs N   bench on the first N read pairs only (default: whole lane)
 
 set -uo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/path.sh"
 export LC_ALL=C
 export REF_PATH=/nonexistent
 export REF_CACHE=
@@ -322,7 +323,7 @@ archive_lane_cram() {
 
 # ---------------------------------------------------------------- archive: zstd / xz
 archive_lane_stream() {
-  local r1=$1 r2=$2 base=$3
+  local r1=$1 r2=$2 base=$3 why
   local n1f n2f; n1f=$(basename "${r1%.gz}").$EXT; n2f=$(basename "${r2%.gz}").$EXT
   local manifest="$OUT/$base.$EXT.manifest.txt"
   if [[ -e "$manifest" ]]; then log "$base: archive already exists, skipping"; return 0; fi
@@ -335,7 +336,7 @@ archive_lane_stream() {
   for k in 1 2; do
     src=$r1; out="$OUT/$n1f"; [[ $k -eq 2 ]] && { src=$r2; out="$OUT/$n2f"; }
     rm -f "$out.unverified"
-    build_stream "$src" "$k" "$out.unverified" || { echo "ERROR: $base: compression failed $(tail -q -n 2 "$P/comp.err" 2>/dev/null | tr "\n" " ")" >&2; rm -f "$OUT/$n1f.unverified" "$OUT/$n2f.unverified"; return 1; }
+    build_stream "$src" "$k" "$out.unverified" || { why=$(tail -q -n 2 "$P/comp.err" 2>/dev/null | tr "\n" " "); echo "ERROR: $base: compression failed: ${why:-the reason is on the line above}" >&2; rm -f "$OUT/$n1f.unverified" "$OUT/$n2f.unverified"; return 1; }
     cp "$P/src$k.digest" "$P/keep$k.digest"; cp "$P/src$k.gzmd5" "$P/keep$k.gzmd5"
   done
   t1=$(now)

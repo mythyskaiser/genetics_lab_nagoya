@@ -20,6 +20,7 @@
 #                       size / time table. Needs the BAM index.
 
 set -uo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/path.sh"
 export LC_ALL=C
 # Never let htslib look for a reference on the network; only --ref is used.
 export REF_PATH=/nonexistent

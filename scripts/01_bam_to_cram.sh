@@ -21,6 +21,7 @@
 
 set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/path.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/progress.sh"
 export LC_ALL=C
 # Never let htslib look for a reference on the network; only --ref is used.
 export REF_PATH=/nonexistent
@@ -70,7 +71,7 @@ fi
 mkdir -p "$OUT" || die "cannot create $OUT"
 OUT=$(cd "$OUT" && pwd)
 TMP=$(mktemp -d "$OUT/tmp.XXXXXX")
-trap 'rm -rf "$TMP"' EXIT
+trap 'progress_stop; rm -rf "$TMP"' EXIT
 NAME=$(basename "$BAM"); NAME=${NAME%.bam}
 
 # ---------------------------------------------------------------- reference
@@ -172,13 +173,18 @@ convert() {
   fi
   local opts; opts=$(fmt_opts "$CRAMV" "$PROFILE" "$LEVEL" "$EMBED")
 
-  log "converting with -O $opts on $THREADS threads"
+  log "converting $(gib "$bsize") with -O $opts on $THREADS threads"
   local t0 t1 t2
+  # Reading every record back for the comparison takes roughly this share of
+  # the conversion time; only used for the "time left" estimate.
+  local ratio=0.6
   t0=$(now)
   rm -f "$work"
-  samtools view -@ "$THREADS" --no-PG -T "$REF" -O "$opts" -o "$work" "$BAM" || { rm -f "$work"; die "conversion failed"; }
+  progress_start --label "convert" --stage compress --item-bytes "$bsize" --step-total "$bsize" --ratio "$ratio" --step-start "$t0" -- "$BAM"
+  samtools view -@ "$THREADS" --no-PG -T "$REF" -O "$opts" -o "$work" "$BAM" || { progress_stop; rm -f "$work"; die "conversion failed"; }
+  progress_stop
   t1=$(now)
-  log "conversion finished in $(( (t1 - t0) / 60 )) min; verifying every record"
+  log "conversion finished in $(hms $((t1 - t0))); reading every record back from both files and comparing"
 
   samtools quickcheck "$work" || die "quickcheck failed on the new CRAM (left as $work)"
   local half=$(( THREADS / 2 )); [[ $half -lt 1 ]] && half=1
@@ -188,9 +194,11 @@ convert() {
   local p2=$!
   md5sum < "$BAM" | cut -d' ' -f1 > "$TMP/bam.md5" &
   local p3=$!
+  progress_start --label "verify" --stage verify --combine min --item-bytes "$bsize" --step-total "$bsize" --ratio "$ratio" --step-start "$t0" -- "$BAM" "$work"
   wait "$p1"; local r1=$?
   wait "$p2"; local r2=$?
   wait "$p3"
+  progress_stop
   t2=$(now)
   [[ $r1 -eq 0 && $r2 -eq 0 ]] || die "decoding failed during verification (CRAM left as $work)"
 
@@ -210,6 +218,7 @@ convert() {
   fi
 
   mv "$work" "$final"
+  log "records are identical; indexing the CRAM and computing checksums"
   samtools index -@ "$THREADS" "$final" || die "indexing failed"
   local csize; csize=$(stat -c %s "$final")
   {
@@ -230,13 +239,16 @@ convert() {
     echo "reference_md5=$(md5sum < "$REF" | cut -d' ' -f1)"
     echo "samtools=$ST_VERSION htslib=$HTS_VERSION"
     echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    echo "minutes_convert=$(( (t1 - t0) / 60 )) minutes_verify=$(( (t2 - t1) / 60 ))"
+    echo "threads=$THREADS"
+    echo "seconds_convert=$((t1 - t0))"
+    echo "seconds_verify=$((t2 - t1))"
   } > "$manifest"
 
   echo
   echo "VERIFIED: $final"
   echo "BAM  $(gib "$bsize")"
-  echo "CRAM $(gib "$csize")  ($(awk -v c="$csize" -v b="$bsize" 'BEGIN{printf "%.1f", 100*c/b}')% of the BAM)"
+  echo "CRAM $(gib "$csize")  ($(awk -v c="$csize" -v b="$bsize" 'BEGIN{printf "%.1f%% of the BAM, saved %.2f GiB", 100*c/b, (b-c)/1073741824}'))"
+  echo "time: convert $(hms $((t1 - t0))), read back and compare $(hms $((t2 - t1)))"
   echo "manifest: $manifest"
   echo "The source BAM was not touched."
 }

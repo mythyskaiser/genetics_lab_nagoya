@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Digests of a FASTQ stream read from stdin.
 
-Prints "<records>\t<md5>\t<content_digest>".
+Prints "<records>\t<md5>\t<content_digest>\t<bytes>\t<bases>".
 
   md5             MD5 of the stream exactly as read (what md5sum would print):
                   equal values mean byte-identical FASTQ.
@@ -9,6 +9,8 @@ Prints "<records>\t<md5>\t<content_digest>".
                   depend on the order of the records: equal values (with equal
                   counts) mean the same set of reads - same names, bases and
                   qualities - in a possibly different order.
+  bytes           size of the stream, i.e. of the uncompressed FASTQ text.
+  bases           total length of the sequence lines.
 """
 import hashlib
 import sys
@@ -20,17 +22,22 @@ def main():
     stream = hashlib.md5()
     total = 0
     records = 0
+    size = 0
+    bases = 0
     md5 = hashlib.md5
     readline = sys.stdin.buffer.readline
     while True:
         name = readline()
         if not name:
             break
-        record = name + readline() + readline() + readline()
+        seq = readline()
+        record = name + seq + readline() + readline()
         stream.update(record)
         total += int.from_bytes(md5(record).digest(), "big")
         records += 1
-    print(f"{records}\t{stream.hexdigest()}\t{total & MASK:032x}")
+        size += len(record)
+        bases += len(seq) - 1
+    print(f"{records}\t{stream.hexdigest()}\t{total & MASK:032x}\t{size}\t{bases}")
 
 
 if __name__ == "__main__":

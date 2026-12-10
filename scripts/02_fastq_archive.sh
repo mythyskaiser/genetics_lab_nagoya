@@ -32,6 +32,7 @@
 
 set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/path.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/progress.sh"
 export LC_ALL=C
 export REF_PATH=/nonexistent
 export REF_CACHE=
@@ -113,7 +114,7 @@ OUT=$(cd "$OUT" && pwd)
 # mounted in WSL (/mnt/c, /mnt/d), so P lives on the Linux side.
 TMP=$(mktemp -d "$OUT/tmp.XXXXXX") || die "cannot write to $OUT"
 P=$(mktemp -d "${TMPDIR:-/tmp}/fqarch.XXXXXX") || die "cannot create a work directory in ${TMPDIR:-/tmp}"
-trap 'rm -rf "$TMP" "$P"' EXIT
+trap 'progress_stop; rm -rf "$TMP" "$P"' EXIT
 mkfifo "$P/probe" 2>/dev/null || die "cannot create named pipes in ${TMPDIR:-/tmp}; set TMPDIR to a directory on a Linux filesystem"
 rm -f "$P/probe"
 
@@ -241,22 +242,36 @@ have_space() {  # $1=base $2=bytes needed
   [[ "$avail" -ge "$2" ]] || { echo "ERROR: $1: not enough free space in $OUT ($(gib "$avail") available, about $(gib "$2") needed)" >&2; return 1; }
 }
 
-source_lines() {  # manifest lines describing the two source files; needs n1 m1 n2 m2
+source_lines() {  # manifest lines describing the two source files; needs n1 m1 fb1 nb1 and n2 m2 fb2 nb2
   echo "r1_file=$(basename "$1")"
   echo "r1_gz_bytes=$(stat -c %s "$1")"
   echo "r1_gz_md5=$(cat "$P/keep1.gzmd5")"
   echo "r1_reads=$n1"
   echo "r1_md5_decompressed=$m1"
+  echo "r1_fastq_bytes=$fb1"
+  echo "r1_bases=$nb1"
   echo "r2_file=$(basename "$2")"
   echo "r2_gz_bytes=$(stat -c %s "$2")"
   echo "r2_gz_md5=$(cat "$P/keep2.gzmd5")"
   echo "r2_reads=$n2"
   echo "r2_md5_decompressed=$m2"
+  echo "r2_fastq_bytes=$fb2"
+  echo "r2_bases=$nb2"
 }
 
-report_lane() {  # $1=base $2=input bytes $3=output bytes
-  log "$1: VERIFIED  $(gib "$2") -> $(gib "$3") ($(awk -v a="$3" -v b="$2" 'BEGIN{printf "%.1f", 100*a/b}')% of FASTQ.gz)"
+report_lane() {  # $1=base $2=input bytes $3=output bytes $4=seconds compressing $5=seconds verifying
+  log "$1: VERIFIED  $(gib "$2") -> $(gib "$3") ($(awk -v a="$3" -v b="$2" 'BEGIN{s = (b-a)/1073741824; if (s > -0.005 && s < 0.005) s = 0; printf "%.1f%% of FASTQ.gz, saved %.2f GiB", 100*a/b, s}')) in $(hms $(($4 + $5))) (compress $(hms "$4"), read back and compare $(hms "$5"))"
   TOTAL_IN=$((TOTAL_IN + $2)); TOTAL_OUT=$((TOTAL_OUT + $3))
+  LAST_TC=$4; LAST_TV=$5
+}
+
+# Live progress of one phase of the current lane; the step context (how many
+# bytes of lanes this run has to do and has done) comes from the main loop.
+# $1=stage(compress|verify) $2=bytes this phase reads in total $3=bytes of them already read; then the files
+progress_phase() {
+  local stage=$1 total=$2 before=$3; shift 3
+  progress_start --label "lane ${LANE_NO:-1}/${LANES_TODO:-1} $stage" --stage "$stage" --phase-total "$total" --phase-before "$before" \
+    --item-bytes "${CUR_BYTES:-0}" --step-total "${STEP_BYTES:-0}" --step-done "${DONE_BYTES:-0}" --ratio "${RATIO:-0.3}" --step-start "${STEP_T0:-0}" -- "$@"
 }
 
 # ---------------------------------------------------------------- archive: cram
@@ -283,16 +298,20 @@ archive_lane_cram() {
   log "$base: compressing $(gib "$insize") of FASTQ.gz$([[ $REORDER -eq 1 ]] && echo ' (reordered)')"
   t0=$(now)
   rm -f "$work"
-  build_archive "$r1" "$r2" "$work" "$opts" "$REORDER" || { echo "ERROR: $base: compression failed: $(tail -q -n 2 "$P/import.err" "$P/sort.err" 2>/dev/null | tr "\n" " ")" >&2; rm -f "$work"; return 1; }
+  progress_phase compress "$insize" 0 "$r1" "$r2"
+  build_archive "$r1" "$r2" "$work" "$opts" "$REORDER" || { progress_stop; echo "ERROR: $base: compression failed: $(tail -q -n 2 "$P/import.err" "$P/sort.err" 2>/dev/null | tr "\n" " ")" >&2; rm -f "$work"; return 1; }
+  progress_stop
   t1=$(now)
   local k; for k in 1 2; do cp "$P/src$k.digest" "$P/keep$k.digest"; cp "$P/src$k.gzmd5" "$P/keep$k.gzmd5"; done
 
   log "$base: restoring FASTQ from the archive and comparing with the source"
-  restore_digest "$work" "$REORDER" || { echo "ERROR: $base: restoring from the archive failed (left as $work): $(head -c 300 "$P/v.err")" >&2; return 1; }
+  progress_phase verify "$(stat -c %s "$work")" 0 "$work"
+  restore_digest "$work" "$REORDER" || { progress_stop; echo "ERROR: $base: restoring from the archive failed (left as $work): $(head -c 300 "$P/v.err")" >&2; return 1; }
+  progress_stop
   t2=$(now)
-  local n1 m1 c1 n2 m2 c2 rn1 rm1 rc1 rn2 rm2 rc2
-  read -r n1 m1 c1 < "$P/keep1.digest"; read -r n2 m2 c2 < "$P/keep2.digest"
-  read -r rn1 rm1 rc1 < "$P/v.r1.digest"; read -r rn2 rm2 rc2 < "$P/v.r2.digest"
+  local n1 m1 c1 fb1 nb1 n2 m2 c2 fb2 nb2 rn1 rm1 rc1 rn2 rm2 rc2 _
+  read -r n1 m1 c1 fb1 nb1 < "$P/keep1.digest"; read -r n2 m2 c2 fb2 nb2 < "$P/keep2.digest"
+  read -r rn1 rm1 rc1 _ < "$P/v.r1.digest"; read -r rn2 rm2 rc2 _ < "$P/v.r2.digest"
   echo "  R1: reads $n1 -> $rn1   md5 $m1 -> $rm1"
   echo "  R2: reads $n2 -> $rn2   md5 $m2 -> $rm2"
   if [[ "$n1" != "$rn1" || "$n2" != "$rn2" || "$m1" != "$rm1" || "$m2" != "$rm2" || "$n1" != "$n2" || "$n1" -eq 0 ]]; then
@@ -316,9 +335,11 @@ archive_lane_cram() {
     echo "format_options=$opts"
     echo "tool=samtools $ST_VERSION htslib $HTS_VERSION"
     echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    echo "minutes_compress=$(( (t1 - t0) / 60 )) minutes_verify=$(( (t2 - t1) / 60 ))"
+    echo "threads=$THREADS"
+    echo "seconds_compress=$((t1 - t0))"
+    echo "seconds_verify=$((t2 - t1))"
   } > "$manifest"
-  report_lane "$base" "$insize" "$asize"
+  report_lane "$base" "$insize" "$asize" $((t1 - t0)) $((t2 - t1))
 }
 
 # ---------------------------------------------------------------- archive: zstd / xz
@@ -328,7 +349,7 @@ archive_lane_stream() {
   local manifest="$OUT/$base.$EXT.manifest.txt"
   if [[ -e "$manifest" ]]; then log "$base: archive already exists, skipping"; return 0; fi
   [[ -e "$OUT/$n1f" || -e "$OUT/$n2f" ]] && { echo "ERROR: $base: $n1f or $n2f already exists in $OUT without a manifest - refusing to overwrite" >&2; return 1; }
-  local insize=$(( $(stat -c %s "$r1") + $(stat -c %s "$r2") )) t0 t1 t2 k src out
+  local insize=$(( $(stat -c %s "$r1") + $(stat -c %s "$r2") )) t0 t1 t2 k src out before zsize
   have_space "$base" "$insize" || return 1
 
   log "$base: compressing $(gib "$insize") of FASTQ.gz with: $COMP"
@@ -336,21 +357,27 @@ archive_lane_stream() {
   for k in 1 2; do
     src=$r1; out="$OUT/$n1f"; [[ $k -eq 2 ]] && { src=$r2; out="$OUT/$n2f"; }
     rm -f "$out.unverified"
-    build_stream "$src" "$k" "$out.unverified" || { why=$(tail -q -n 2 "$P/comp.err" 2>/dev/null | tr "\n" " "); echo "ERROR: $base: compression failed: ${why:-the reason is on the line above}" >&2; rm -f "$OUT/$n1f.unverified" "$OUT/$n2f.unverified"; return 1; }
+    before=0; [[ $k -eq 2 ]] && before=$(stat -c %s "$r1")
+    progress_phase compress "$insize" "$before" "$src"
+    build_stream "$src" "$k" "$out.unverified" || { progress_stop; why=$(tail -q -n 2 "$P/comp.err" 2>/dev/null | tr "\n" " "); echo "ERROR: $base: compression failed: ${why:-the reason is on the line above}" >&2; rm -f "$OUT/$n1f.unverified" "$OUT/$n2f.unverified"; return 1; }
+    progress_stop
     cp "$P/src$k.digest" "$P/keep$k.digest"; cp "$P/src$k.gzmd5" "$P/keep$k.gzmd5"
   done
   t1=$(now)
 
   log "$base: decompressing the archive and comparing with the source"
+  zsize=$(( $(stat -c %s "$OUT/$n1f.unverified") + $(stat -c %s "$OUT/$n2f.unverified") ))
   for k in 1 2; do
-    out="$OUT/$n1f"; [[ $k -eq 2 ]] && out="$OUT/$n2f"
+    out="$OUT/$n1f"; before=0; [[ $k -eq 2 ]] && { out="$OUT/$n2f"; before=$(stat -c %s "$OUT/$n1f.unverified"); }
+    progress_phase verify "$zsize" "$before" "$out.unverified"
     eval "$DECOMP" < "$out.unverified" 2> "$P/v.err" | python3 "$FQDIGEST" > "$P/v.r$k.digest"
-    [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "ERROR: $base: decompression failed (left as $out.unverified): $(head -c 300 "$P/v.err")" >&2; return 1; }
+    [[ ${PIPESTATUS[0]} -eq 0 ]] || { progress_stop; echo "ERROR: $base: decompression failed (left as $out.unverified): $(head -c 300 "$P/v.err")" >&2; return 1; }
+    progress_stop
   done
   t2=$(now)
-  local n1 m1 c1 n2 m2 c2 rn1 rm1 rc1 rn2 rm2 rc2
-  read -r n1 m1 c1 < "$P/keep1.digest"; read -r n2 m2 c2 < "$P/keep2.digest"
-  read -r rn1 rm1 rc1 < "$P/v.r1.digest"; read -r rn2 rm2 rc2 < "$P/v.r2.digest"
+  local n1 m1 c1 fb1 nb1 n2 m2 c2 fb2 nb2 rn1 rm1 rc1 rn2 rm2 rc2 _
+  read -r n1 m1 c1 fb1 nb1 < "$P/keep1.digest"; read -r n2 m2 c2 fb2 nb2 < "$P/keep2.digest"
+  read -r rn1 rm1 rc1 _ < "$P/v.r1.digest"; read -r rn2 rm2 rc2 _ < "$P/v.r2.digest"
   echo "  R1: reads $n1 -> $rn1   md5 $m1 -> $rm1"
   echo "  R2: reads $n2 -> $rn2   md5 $m2 -> $rm2"
   if [[ "$n1" != "$n2" ]]; then
@@ -380,9 +407,11 @@ archive_lane_stream() {
     echo "compress_command=$COMP"
     echo "tool=$TOOLVER"
     echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    echo "minutes_compress=$(( (t1 - t0) / 60 )) minutes_verify=$(( (t2 - t1) / 60 ))"
+    echo "threads=$THREADS"
+    echo "seconds_compress=$((t1 - t0))"
+    echo "seconds_verify=$((t2 - t1))"
   } > "$manifest"
-  report_lane "$base" "$insize" "$((s1 + s2))"
+  report_lane "$base" "$insize" "$((s1 + s2))" $((t1 - t0)) $((t2 - t1))
 }
 
 # ---------------------------------------------------------------- bench
@@ -398,8 +427,9 @@ bench_cram() {  # $1=label $2=opts $3=reorder
   t2=$(now)
   size=$(stat -c %s "$a")
   local n1 m1 c1 n2 m2 c2 rn1 rm1 rc1 rn2 rm2 rc2
-  read -r n1 m1 c1 < "$P/src1.digest"; read -r n2 m2 c2 < "$P/src2.digest"
-  read -r rn1 rm1 rc1 < "$P/v.r1.digest"; read -r rn2 rm2 rc2 < "$P/v.r2.digest"
+  local _
+  read -r n1 m1 c1 _ < "$P/src1.digest"; read -r n2 m2 c2 _ < "$P/src2.digest"
+  read -r rn1 rm1 rc1 _ < "$P/v.r1.digest"; read -r rn2 rm2 rc2 _ < "$P/v.r2.digest"
   if [[ $rc -ne 0 ]]; then verdict="RESTORE FAILED"
   elif [[ "$m1" == "$rm1" && "$m2" == "$rm2" && "$n1" == "$rn1" ]]; then verdict="byte-identical"
   elif [[ "$c1" == "$rc1" && "$c2" == "$rc2" && "$n1" == "$rn1" && "$n2" == "$rn2" ]]; then verdict="same reads, other order"
@@ -494,11 +524,39 @@ else
     log "method=$METHOD ($TOOLVER), threads=$THREADS"
   fi
   TOTAL_IN=0 TOTAL_OUT=0 FAILED=0
+  # What this run has to do, for the progress display: lanes without an archive.
+  lane_done() {
+    if [[ "$METHOD" == cram ]]; then [[ -e "$OUT/$1.unaligned.cram" ]]; else [[ -e "$OUT/$1.$EXT.manifest.txt" ]]; fi
+  }
+  lane_bytes() { echo $(( $(stat -c %s "${R1S[$1]}") + $(stat -c %s "${R2S[$1]}") )); }
+  STEP_BYTES=0 LANES_TODO=0 DONE_BYTES=0 LANE_NO=0 CUR_BYTES=0 SUM_TC=0 SUM_TV=0 LAST_TC=0 LAST_TV=0
   for i in "${!R1S[@]}"; do
+    lane_done "${BASES[$i]}" && continue
+    LANES_TODO=$((LANES_TODO + 1)); STEP_BYTES=$((STEP_BYTES + $(lane_bytes "$i")))
+  done
+  # How long reading back takes relative to compressing: measured on the lanes
+  # already archived here if there are any, otherwise a starting guess that is
+  # replaced as soon as the first lane of this run is finished.
+  case "$METHOD" in cram) RATIO=0.35; MGLOB="*.unaligned.cram.manifest.txt" ;; zstd) RATIO=0.05; MGLOB="*.zst.manifest.txt" ;; *) RATIO=0.15; MGLOB="*.xz.manifest.txt" ;; esac
+  measured=$(cat "$OUT"/$MGLOB 2>/dev/null | awk -F= '$1=="seconds_compress"{c+=$2} $1=="seconds_verify"{v+=$2} END{if (c > 0) printf "%.4f", v/c}')
+  [[ -n "$measured" ]] && RATIO=$measured
+  [[ $LANES_TODO -gt 0 ]] && log "lanes to archive in this run: $LANES_TODO of ${#R1S[@]} ($(gib "$STEP_BYTES") of FASTQ.gz)"
+  STEP_T0=$(now)
+  for i in "${!R1S[@]}"; do
+    todo=1; lane_done "${BASES[$i]}" && todo=0
+    if [[ $todo -eq 1 ]]; then LANE_NO=$((LANE_NO + 1)); CUR_BYTES=$(lane_bytes "$i"); fi
     if [[ "$METHOD" == cram ]]; then
-      archive_lane_cram "${R1S[$i]}" "${R2S[$i]}" "${BASES[$i]}" || FAILED=$((FAILED + 1))
+      archive_lane_cram "${R1S[$i]}" "${R2S[$i]}" "${BASES[$i]}"; rc=$?
     else
-      archive_lane_stream "${R1S[$i]}" "${R2S[$i]}" "${BASES[$i]}" || FAILED=$((FAILED + 1))
+      archive_lane_stream "${R1S[$i]}" "${R2S[$i]}" "${BASES[$i]}"; rc=$?
+    fi
+    [[ $rc -ne 0 ]] && FAILED=$((FAILED + 1))
+    [[ $todo -eq 1 ]] || continue
+    if [[ $rc -eq 0 ]]; then
+      DONE_BYTES=$((DONE_BYTES + CUR_BYTES)); SUM_TC=$((SUM_TC + LAST_TC)); SUM_TV=$((SUM_TV + LAST_TV))
+      [[ $SUM_TC -gt 0 ]] && RATIO=$(awk -v c="$SUM_TC" -v v="$SUM_TV" 'BEGIN{printf "%.4f", v/c}')
+    else
+      STEP_BYTES=$((STEP_BYTES - CUR_BYTES))   # a failed lane is not part of the remaining work
     fi
   done
   echo

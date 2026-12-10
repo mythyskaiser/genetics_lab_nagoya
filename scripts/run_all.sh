@@ -26,9 +26,14 @@
 #   --skip-bam          do not convert the BAM
 #   --no-keep-awake     do not ask Windows to stay awake while the script runs
 #
+# While it works, the last line of the terminal shows the progress: what is
+# being done, percent, time elapsed and an estimate of the time left.
+#
 # Results in --out:
+#   SUMMARY.txt   the result: sizes, space saved, compression and read-back
+#                 times, per lane and in total
+#   SUMMARY.tsv   the same numbers as a table for a spreadsheet
 #   run_all.log   everything that was printed
-#   SUMMARY.txt   what was done, sizes, times
 #   inspect/  fastq_cram/  fastq_zstd/  bam_cram/
 
 set -uo pipefail
@@ -51,7 +56,7 @@ while [[ $# -gt 0 ]]; do
     --skip-zstd)     DO_ZSTD=0; shift ;;
     --skip-bam)      DO_BAM=0; shift ;;
     --no-keep-awake) KEEP_AWAKE=0; shift ;;
-    -h|--help)       sed -n '2,33p' "$0"; exit 0 ;;
+    -h|--help)       sed -n '2,38p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -68,6 +73,8 @@ mkdir -p "$OUT" || { echo "ERROR: cannot create $OUT" >&2; exit 1; }
 OUT=$(cd "$OUT" && pwd)
 LOG="$OUT/run_all.log"
 SUMMARY="$OUT/SUMMARY.txt"
+RUN_T0=$(date +%s)
+command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 is not installed. Run this first:  bash $HERE/setup_tools.sh" >&2; exit 1; }
 
 # Only one run per output directory at a time. The lock goes away by itself
 # when the script ends, however it ends.
@@ -77,30 +84,50 @@ if command -v flock >/dev/null 2>&1; then
   flock -n 8 || { echo "ERROR: another run_all.sh is already working in $OUT - its progress is in $LOG" >&2; exit 1; }
 fi
 
-# Everything printed from here on also goes to the log. The log writer ignores
-# Ctrl-C so that the last messages are not lost.
+# Everything printed from here on also goes to the log. The writer shows the
+# progress reports of the steps as one live line at the bottom of the terminal
+# and keeps one of them in the log every 10 minutes. It ignores Ctrl-C so that
+# the last messages are not lost.
 exec 3>&1 4>&2
-exec > >(exec 8>&-; trap '' INT; exec tee -a "$LOG") 2>&1
+exec > >(exec 8>&-; exec python3 "$HERE/lib/logmux.py" "$LOG") 2>&1
 TEE_PID=$!
+export PROGRESS_STYLE=marker
 
 gib()   { awk -v b="$1" 'BEGIN{printf "%.1f GiB", b/1073741824}'; }
-pct()   { awk -v a="$1" -v b="$2" 'BEGIN{if (b > 0) printf "%.1f%%", 100*a/b; else printf "-"}'; }
 bytes() { local t=0 f; for f in "$@"; do [[ -f "$f" ]] && t=$((t + $(stat -c %s "$f"))); done; echo "$t"; }
 stamp() { date '+%Y-%m-%d %H:%M:%S'; }
 
-STEP_NAMES=() STEP_RESULTS=() FAILED_STEPS=0
-note_step() { STEP_NAMES+=("$1"); STEP_RESULTS+=("$2"); }
-run_step() {  # $1 = name, rest = command
-  local name=$1 t0 rc mins; shift
+STEP_NAMES=() STEP_STATUS=() STEP_SECONDS=() STEP_NOTES=() FAILED_STEPS=0
+STEP_NO=0 STEP_COUNT=0 CUR_STEP="" CUR_T0=0
+note_step() { STEP_NAMES+=("$1"); STEP_STATUS+=("$2"); STEP_SECONDS+=("$3"); STEP_NOTES+=("$4"); }
+run_step() {  # $1 = name, $2 = short name for the progress line, rest = command
+  local name=$1 short=$2 rc secs; shift 2
+  STEP_NO=$((STEP_NO + 1))
   echo
-  echo "================ $(stamp)  START: $name"
-  t0=$(date +%s)
-  "$@"; rc=$?
-  mins=$(( ($(date +%s) - t0) / 60 ))
-  if [[ $rc -eq 0 ]]; then note_step "$name" "OK ($mins min)"
-  else FAILED_STEPS=$((FAILED_STEPS + 1)); note_step "$name" "FAILED after $mins min - search the log for ERROR"; fi
-  echo "================ $(stamp)  END: $name (exit $rc, $mins min)"
+  echo "================ $(stamp)  START step $STEP_NO of $STEP_COUNT: $name"
+  CUR_STEP=$name; CUR_T0=$(date +%s)
+  PROGRESS_PREFIX="[$STEP_NO/$STEP_COUNT $short]" "$@"; rc=$?
+  secs=$(( $(date +%s) - CUR_T0 )); CUR_STEP=""
+  if [[ $rc -eq 0 ]]; then note_step "$name" OK "$secs" ""
+  else FAILED_STEPS=$((FAILED_STEPS + 1)); note_step "$name" FAILED "$secs" "search run_all.log for ERROR"; fi
+  echo "================ $(stamp)  END step $STEP_NO of $STEP_COUNT: $name (exit $rc, took $(hms "$secs"))"
   return 0
+}
+hms() { local s=$1; [[ $s -ge 86400 ]] && printf '%dd ' $((s / 86400)); printf '%d:%02d:%02d' $((s % 86400 / 3600)) $((s % 3600 / 60)) $((s % 60)); }
+
+# SUMMARY.txt and SUMMARY.tsv, also printed. $1 = "interrupted" when the run was stopped.
+SPACE_WARN="" SUMMARY_DONE=0
+write_summary() {
+  [[ $SUMMARY_DONE -eq 1 ]] && return 0
+  SUMMARY_DONE=1
+  local args=(--out "$OUT" --started "$RUN_T0" --threads "$THREADS") i
+  [[ -n "$FASTQ_DIR" ]] && args+=(--fastq-dir "$FASTQ_DIR")
+  [[ -n "$BAM" ]] && args+=(--bam "$BAM")
+  for i in "${!STEP_NAMES[@]}"; do args+=(--step "${STEP_NAMES[$i]}"$'\t'"${STEP_STATUS[$i]}"$'\t'"${STEP_SECONDS[$i]}"$'\t'"${STEP_NOTES[$i]}"); done
+  [[ -n "$SPACE_WARN" ]] && args+=(--note "$SPACE_WARN")
+  [[ "${1:-}" == interrupted ]] && args+=(--interrupted)
+  echo
+  python3 "$HERE/lib/report.py" "${args[@]}" || echo "ERROR: could not write $SUMMARY"
 }
 
 # ---------------------------------------------------------------- keep Windows awake
@@ -160,7 +187,16 @@ finish() {
   return $rc
 }
 trap finish EXIT
-trap 'INTERRUPTED=1; echo; echo "Interrupted $(stamp). Finished work is kept; run the same command again to continue."; exit 130' INT TERM HUP
+interrupted() {
+  trap '' INT TERM HUP
+  INTERRUPTED=1
+  [[ -n "$CUR_STEP" ]] && note_step "$CUR_STEP" INTERRUPTED $(( $(date +%s) - CUR_T0 )) "not finished"
+  write_summary interrupted
+  echo
+  echo "Interrupted $(stamp). Finished work is kept; run the same command again to continue."
+  exit 130
+}
+trap interrupted INT TERM HUP
 
 # ---------------------------------------------------------------- reference lookup
 # Windows paths (D:\ref\x.fa) are turned into WSL paths (/mnt/d/ref/x.fa).
@@ -221,31 +257,32 @@ FQ_BYTES=0; BAM_BYTES=0
 NEED=$(( DO_CRAM * FQ_BYTES * 75 / 100 + DO_ZSTD * FQ_BYTES * 90 / 100 + DO_BAM * BAM_BYTES * 70 / 100 ))
 AVAIL=$(df -PB1 "$OUT" | awk 'NR==2{print $4}')
 echo "free space in out: $(gib "$AVAIL"); estimated need if nothing is done yet: up to $(gib "$NEED")"
-SPACE_WARN=""
 if [[ "$AVAIL" -lt "$NEED" ]]; then
   SPACE_WARN="free space ($(gib "$AVAIL")) was below the estimate ($(gib "$NEED")) at start; steps stop safely when space runs out"
   echo "WARNING: $SPACE_WARN"
 fi
 keep_awake
+STEP_COUNT=$((1 + DO_CRAM + DO_BAM + DO_ZSTD))
 
 # ---------------------------------------------------------------- 1. inspect
 INSPECT_ARGS=(--out "$OUT/inspect" --threads "$THREADS")
 [[ -n "$FASTQ_DIR" ]] && INSPECT_ARGS+=(--fastq-dir "$FASTQ_DIR")
 [[ -n "$BAM" ]] && INSPECT_ARGS+=(--bam "$BAM")
-run_step "inspect inputs" bash "$HERE/00_inspect.sh" "${INSPECT_ARGS[@]}"
+run_step "inspect inputs" "inspect" bash "$HERE/00_inspect.sh" "${INSPECT_ARGS[@]}"
 
 # ---------------------------------------------------------------- 2. FASTQ -> unaligned CRAM
 FQ_NAME=""; [[ -n "$FASTQ_DIR" ]] && FQ_NAME=$(basename "$(cd "$FASTQ_DIR" && pwd)")
 if [[ $DO_CRAM -eq 1 ]]; then
-  run_step "FASTQ -> unaligned CRAM" bash "$HERE/02_fastq_archive.sh" --method cram --fastq-dir "$FASTQ_DIR" --out "$OUT/fastq_cram/$FQ_NAME" --threads "$THREADS"
+  run_step "FASTQ -> unaligned CRAM" "FASTQ->CRAM" bash "$HERE/02_fastq_archive.sh" --method cram --fastq-dir "$FASTQ_DIR" --out "$OUT/fastq_cram/$FQ_NAME" --threads "$THREADS"
 fi
 
 # ---------------------------------------------------------------- 3. BAM -> CRAM
 if [[ $DO_BAM -eq 1 ]]; then
   BAM_NAME=$(basename "$BAM"); BAM_NAME=${BAM_NAME%.bam}
   if [[ -f "$OUT/bam_cram/$BAM_NAME.cram" && -f "$OUT/bam_cram/$BAM_NAME.cram.manifest.txt" ]]; then
+    STEP_NO=$((STEP_NO + 1))
     echo; echo "BAM -> CRAM: already done, skipping"
-    note_step "BAM -> CRAM" "OK (done in an earlier run)"
+    note_step "BAM -> CRAM" DONE "" "made in an earlier run"
   else
     HDR="$OUT/inspect/$(basename "$BAM").header.txt"
     if [[ -z "$REF" && -f "$HDR" ]]; then
@@ -253,53 +290,28 @@ if [[ $DO_BAM -eq 1 ]]; then
       [[ -n "$REF" ]] && echo && echo "reference found from the BAM header: $REF"
     fi
     if [[ -z "$REF" ]]; then
+      STEP_NO=$((STEP_NO + 1))
       echo; echo "BAM -> CRAM: SKIPPED - the reference FASTA the BAM was aligned to was not found on this computer."
       if [[ -f "$HDR" ]]; then
         echo "The BAM header names:"
         reference_candidates "$HDR" | sed 's/^/    /' | head -5
       fi
       echo "When the FASTA file is on this computer, run the same command again and add:  --ref /path/to/reference.fa"
-      note_step "BAM -> CRAM" "SKIPPED - reference FASTA not found; run again with --ref"
+      note_step "BAM -> CRAM" SKIPPED "" "reference FASTA not found; run the same command again with --ref"
     else
-      run_step "BAM -> CRAM" bash "$HERE/01_bam_to_cram.sh" --bam "$BAM" --ref "$REF" --out "$OUT/bam_cram" --threads "$THREADS"
+      run_step "BAM -> CRAM" "BAM->CRAM" bash "$HERE/01_bam_to_cram.sh" --bam "$BAM" --ref "$REF" --out "$OUT/bam_cram" --threads "$THREADS"
     fi
   fi
 fi
 
 # ---------------------------------------------------------------- 4. FASTQ -> zstd
 if [[ $DO_ZSTD -eq 1 ]]; then
-  run_step "FASTQ -> zstd -$ZSTD_LEVEL" bash "$HERE/02_fastq_archive.sh" --method zstd --level "$ZSTD_LEVEL" --fastq-dir "$FASTQ_DIR" --out "$OUT/fastq_zstd/$FQ_NAME" --threads "$THREADS"
+  run_step "FASTQ -> zstd -$ZSTD_LEVEL" "FASTQ->zstd" bash "$HERE/02_fastq_archive.sh" --method zstd --level "$ZSTD_LEVEL" --fastq-dir "$FASTQ_DIR" --out "$OUT/fastq_zstd/$FQ_NAME" --threads "$THREADS"
 fi
 
 # ---------------------------------------------------------------- summary
-{
-  echo "run_all summary, $(stamp)"
-  echo
-  for i in "${!STEP_NAMES[@]}"; do printf '%-28s %s\n' "${STEP_NAMES[$i]}" "${STEP_RESULTS[$i]}"; done
-  echo
-  if [[ -n "$FASTQ_DIR" ]]; then
-    LANES=$(find "$FASTQ_DIR" -maxdepth 1 -type f \( -name '*_1.fq.gz' -o -name '*_1.fastq.gz' -o -name '*_R1.fq.gz' -o -name '*_R1.fastq.gz' -o -name '*_R1_001.fastq.gz' \) | wc -l)
-    echo "FASTQ source:        $(gib "$FQ_BYTES") in $LANES lanes"
-    if [[ $DO_CRAM -eq 1 ]]; then
-      D="$OUT/fastq_cram/$FQ_NAME"; N=$(ls "$D"/*.unaligned.cram.manifest.txt 2>/dev/null | wc -l); B=$(bytes "$D"/*.unaligned.cram)
-      echo "  unaligned CRAM:    $(gib "$B")  verified lanes: $N of $LANES$([[ $N -eq $LANES ]] && echo "  = $(pct "$B" "$FQ_BYTES") of the source")"
-    fi
-    if [[ $DO_ZSTD -eq 1 ]]; then
-      D="$OUT/fastq_zstd/$FQ_NAME"; N=$(ls "$D"/*.zst.manifest.txt 2>/dev/null | wc -l); B=$(bytes "$D"/*.zst)
-      echo "  zstd:              $(gib "$B")  verified lanes: $N of $LANES$([[ $N -eq $LANES ]] && echo "  = $(pct "$B" "$FQ_BYTES") of the source")"
-    fi
-  fi
-  if [[ $DO_BAM -eq 1 ]]; then
-    echo "BAM source:          $(gib "$BAM_BYTES")"
-    C="$OUT/bam_cram/$BAM_NAME.cram"
-    if [[ -f "$C" && -f "$C.manifest.txt" ]]; then echo "  CRAM:              $(gib "$(stat -c %s "$C")")  verified  = $(pct "$(stat -c %s "$C")" "$BAM_BYTES") of the BAM"
-    else echo "  CRAM:              not made"; fi
-  fi
-  [[ -n "$SPACE_WARN" ]] && { echo; echo "Note: $SPACE_WARN"; }
-  echo
-  echo "An archive counts only if it is listed above as verified. Files named *.unverified are unfinished."
-  echo "The source files were not touched."
-} | tee "$SUMMARY"
+write_summary
 echo
-echo "################ run_all finished $(stamp).  Summary: $SUMMARY   Full log: $LOG"
+echo "################ run_all finished $(stamp), took $(hms $(( $(date +%s) - RUN_T0 )))"
+echo "Summary: $SUMMARY   Table: $OUT/SUMMARY.tsv   Full log: $LOG"
 [[ $FAILED_STEPS -eq 0 ]] || exit 1

@@ -276,21 +276,33 @@ bench_cram() {  # $1=label $2=opts $3=reorder
   rm -f "$a"
 }
 
+# General-purpose compressors are slow at their strongest settings and gain
+# nothing from seeing the whole lane, so they are measured on a sample: the
+# first SAMPLE_PAIRS pairs, compared with gzip of the same sample.
 bench_stream() {  # $1=label $2=compress command $3=decompress command
-  local label=$1 comp=$2 dec=$3 t0 t1 t2 k size=0 verdict="byte-identical" src
+  local label=$1 comp=$2 dec=$3 t0 t1 t2 k size=0 verdict="byte-identical"
   t0=$(now)
   for k in 1 2; do
-    src=$B_R1; [[ $k -eq 2 ]] && src=$B_R2
-    if [[ "$BENCH_PAIRS" -gt 0 ]]; then $GZ -dc < "$src" 2>/dev/null | head -n $((BENCH_PAIRS * 4)); else $GZ -dc < "$src"; fi | eval "$comp" > "$TMP/b$k.bin"
+    eval "$comp" < "$TMP/sample$k.fq" > "$TMP/b$k.bin"
     size=$((size + $(stat -c %s "$TMP/b$k.bin")))
   done
   t1=$(now)
   for k in 1 2; do
-    [[ "$(eval "$dec" < "$TMP/b$k.bin" | md5sum | cut -d' ' -f1)" == "$(cut -f2 "$TMP/base$k.digest")" ]] || verdict="DIFFERENT"
+    [[ "$(eval "$dec" < "$TMP/b$k.bin" | md5sum | cut -d' ' -f1)" == "$(md5sum < "$TMP/sample$k.fq" | cut -d' ' -f1)" ]] || verdict="DIFFERENT"
   done
   t2=$(now)
-  bench_row "$label" "$size" "$(awk -v a="$size" -v b="$B_GZ" 'BEGIN{printf "%.1f%%", 100*a/b}')" $((t1 - t0)) $((t2 - t1)) "$verdict"
+  bench_row "$label" "$size" "$(awk -v a="$size" -v b="$S_GZ" 'BEGIN{printf "%.1f%%", 100*a/b}')" $((t1 - t0)) $((t2 - t1)) "$verdict"
   rm -f "$TMP"/b[12].bin
+}
+
+make_sample() {
+  local k src
+  S_GZ=0
+  for k in 1 2; do
+    src=$B_R1; [[ $k -eq 2 ]] && src=$B_R2
+    $GZ -dc < "$src" 2>/dev/null | head -n $((SAMPLE_PAIRS * 4)) > "$TMP/sample$k.fq"
+    S_GZ=$((S_GZ + $(gzip -6 < "$TMP/sample$k.fq" | wc -c)))
+  done
 }
 
 bench() {
@@ -312,17 +324,24 @@ bench() {
   bench_row method bytes "vs gz" "enc s" "dec s" "restored FASTQ"
   bench_row "source .fq.gz" "$B_GZ" "100.0%" - - -
   bench_cram "CRAM 3.1 normal"              "cram,version=3.1"         0
-  cp "$TMP/src1.digest" "$TMP/base1.digest"; cp "$TMP/src2.digest" "$TMP/base2.digest"
   bench_cram "CRAM 3.1 archive"             "cram,version=3.1,archive" 0
   bench_cram "CRAM 3.1 archive + reorder"   "cram,version=3.1,archive" 1
+  echo
+  echo "reads per file: ${B_READS:-?}.  'reorder' depends on coverage: a part of a lane understates its gain."
+
+  SAMPLE_PAIRS=1000000; [[ "$BENCH_PAIRS" -gt 0 && "$BENCH_PAIRS" -lt "$SAMPLE_PAIRS" ]] && SAMPLE_PAIRS=$BENCH_PAIRS
+  make_sample
+  echo
+  echo "general-purpose compressors, on at most the first $SAMPLE_PAIRS pairs (vs gzip -6 of the same pairs):"
+  bench_row method bytes "vs gz" "enc s" "dec s" "restored FASTQ"
+  bench_row "gzip -6" "$S_GZ" "100.0%" - - -
   if command -v zstd >/dev/null 2>&1; then
     bench_stream "zstd -19 --long=31" "zstd -19 --long=31 -T$THREADS -q -c" "zstd -d --long=31 -q -c"
   else
     bench_row "zstd -19 --long=31" - - - - "zstd not installed"
   fi
   [[ $WITH_XZ -eq 1 ]] && bench_stream "xz -9" "xz -9 -T$THREADS -c" "xz -d -c"
-  echo
-  echo "reads per file: ${B_READS:-?}.  'reorder' depends on coverage: a part of a lane understates its gain."
+  rm -f "$TMP"/sample[12].fq
 }
 
 # ---------------------------------------------------------------- run

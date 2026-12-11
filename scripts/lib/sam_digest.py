@@ -10,10 +10,12 @@ same order, with identical names, flags, positions, CIGARs, bases, qualities
 and tag values.
 """
 import hashlib
+import signal
 import sys
 
 
 def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)   # Ctrl-C: stop without a traceback
     digest = hashlib.md5()
     update = digest.update
     records = 0

@@ -13,12 +13,14 @@ Prints "<records>\t<md5>\t<content_digest>\t<bytes>\t<bases>".
   bases           total length of the sequence lines.
 """
 import hashlib
+import signal
 import sys
 
 MASK = (1 << 128) - 1
 
 
 def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)   # Ctrl-C: stop without a traceback
     stream = hashlib.md5()
     total = 0
     records = 0

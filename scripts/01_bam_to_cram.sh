@@ -164,27 +164,38 @@ test_region() {
 # ---------------------------------------------------------------- main mode
 convert() {
   local final="$OUT/$NAME.cram" work="$OUT/$NAME.cram.unverified" manifest="$OUT/$NAME.cram.manifest.txt"
+  # Written when a conversion has run to its end; lets a later run that finds
+  # the unverified CRAM go straight to the verification.
+  local mark="$work.converted"
   [[ -e "$final" ]] && die "$final already exists - refusing to overwrite"
   local bsize avail
   bsize=$(stat -c %s "$BAM")
-  avail=$(df -PB1 "$OUT" | awk 'NR==2{print $4}')
-  if [[ "$avail" -lt $((bsize * 7 / 10)) ]]; then
-    die "not enough free space in $OUT: $(gib "$avail") available, about $(gib $((bsize * 7 / 10))) may be needed"
-  fi
   local opts; opts=$(fmt_opts "$CRAMV" "$PROFILE" "$LEVEL" "$EMBED")
+  local t0 t1 t2 tconv="" reused=0
+  # Reading every record back for the comparison takes about as long as the
+  # conversion (measured on a 60 GiB BAM); only used for the "time left" estimate.
+  local ratio=1.0
 
-  log "converting $(gib "$bsize") with -O $opts on $THREADS threads"
-  local t0 t1 t2
-  # Reading every record back for the comparison takes roughly this share of
-  # the conversion time; only used for the "time left" estimate.
-  local ratio=0.6
-  t0=$(now)
-  rm -f "$work"
-  progress_start --label "convert" --stage compress --item-bytes "$bsize" --step-total "$bsize" --ratio "$ratio" --step-start "$t0" -- "$BAM"
-  samtools view -@ "$THREADS" --no-PG -T "$REF" -O "$opts" -o "$work" "$BAM" || { progress_stop; rm -f "$work"; die "conversion failed"; }
-  progress_stop
-  t1=$(now)
-  log "conversion finished in $(hms $((t1 - t0))); reading every record back from both files and comparing"
+  if [[ -s "$work" && -f "$mark" ]] && grep -qxF "format_options=$opts" "$mark" && samtools quickcheck "$work" 2>/dev/null; then
+    reused=1
+    tconv=$(sed -n 's/^seconds_convert=//p' "$mark" | head -1); [[ "$tconv" =~ ^[0-9]+$ ]] || tconv=""
+    log "found the finished conversion of an interrupted run ($(gib "$(stat -c %s "$work")")) - not converting again, going on with the verification"
+    t0=$(now); t1=$t0
+  else
+    rm -f "$work" "$mark"
+    avail=$(df -PB1 "$OUT" | awk 'NR==2{print $4}')
+    if [[ "$avail" -lt $((bsize * 7 / 10)) ]]; then
+      die "not enough free space in $OUT: $(gib "$avail") available, about $(gib $((bsize * 7 / 10))) may be needed"
+    fi
+    log "converting $(gib "$bsize") with -O $opts on $THREADS threads"
+    t0=$(now)
+    progress_start --label "convert" --stage compress --item-bytes "$bsize" --step-total "$bsize" --ratio "$ratio" --step-start "$t0" -- "$BAM"
+    samtools view -@ "$THREADS" --no-PG -T "$REF" -O "$opts" -o "$work" "$BAM" || { progress_stop; rm -f "$work"; die "conversion failed"; }
+    progress_stop
+    t1=$(now); tconv=$((t1 - t0))
+    { echo "format_options=$opts"; echo "seconds_convert=$tconv"; echo "threads=$THREADS"; } > "$mark"
+    log "conversion finished in $(hms "$tconv"); reading every record back from both files and comparing"
+  fi
 
   samtools quickcheck "$work" || die "quickcheck failed on the new CRAM (left as $work)"
   local half=$(( THREADS / 2 )); [[ $half -lt 1 ]] && half=1
@@ -194,13 +205,26 @@ convert() {
   local p2=$!
   md5sum < "$BAM" | cut -d' ' -f1 > "$TMP/bam.md5" &
   local p3=$!
-  progress_start --label "verify" --stage verify --combine min --item-bytes "$bsize" --step-total "$bsize" --ratio "$ratio" --step-start "$t0" -- "$BAM" "$work"
+  if [[ $reused -eq 1 ]]; then
+    progress_start --label "verify" --stage verify --combine min -- "$BAM" "$work"
+  else
+    progress_start --label "verify" --stage verify --combine min --item-bytes "$bsize" --step-total "$bsize" --ratio "$ratio" --step-start "$t0" -- "$BAM" "$work"
+  fi
   wait "$p1"; local r1=$?
   wait "$p2"; local r2=$?
   wait "$p3"
   progress_stop
   t2=$(now)
-  [[ $r1 -eq 0 && $r2 -eq 0 ]] || die "decoding failed during verification (CRAM left as $work)"
+  if [[ $r2 -ne 0 && $r2 -lt 128 ]]; then
+    # samtools itself reported an error while decoding: the file is damaged,
+    # verifying it once more cannot help.
+    rm -f "$mark"
+    die "the new CRAM could not be read back (the reason is on the lines above); it is left as $work. Run the same command again: the conversion will be made from scratch."
+  fi
+  if [[ $r1 -ne 0 && $r1 -lt 128 ]]; then
+    die "the source BAM could not be read to its end (the reason is on the lines above). The converted CRAM is kept as $work; when the BAM is readable, run the same command again: only the verification is repeated."
+  fi
+  [[ $r1 -eq 0 && $r2 -eq 0 ]] || die "the verification was cut short (CRAM left as $work). Run the same command again: only the verification is repeated."
 
   local brec bmd5 crec cmd5
   read -r brec bmd5 < "$TMP/bam.digest"
@@ -214,10 +238,12 @@ convert() {
   echo "digest:  BAM=$bmd5 CRAM=$cmd5"
   echo "header identical (ignoring added M5/UR): $hdr_ok"
   if [[ "$brec" != "$crec" || "$bmd5" != "$cmd5" || "$hdr_ok" != yes || "$brec" -eq 0 ]]; then
+    rm -f "$mark"   # a later run must convert again, not verify this file once more
     die "VERIFICATION FAILED - the CRAM is not equivalent to the BAM. It is left as $work; keep the BAM."
   fi
 
   mv "$work" "$final"
+  rm -f "$mark"
   log "records are identical; indexing the CRAM and computing checksums"
   samtools index -@ "$THREADS" "$final" || die "indexing failed"
   local csize; csize=$(stat -c %s "$final")
@@ -240,15 +266,16 @@ convert() {
     echo "samtools=$ST_VERSION htslib=$HTS_VERSION"
     echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "threads=$THREADS"
-    echo "seconds_convert=$((t1 - t0))"
+    [[ -n "$tconv" ]] && echo "seconds_convert=$tconv"
     echo "seconds_verify=$((t2 - t1))"
+    [[ $reused -eq 1 ]] && echo "note=the conversion was made by an earlier run that was interrupted; this run verified it"
   } > "$manifest"
 
   echo
   echo "VERIFIED: $final"
   echo "BAM  $(gib "$bsize")"
   echo "CRAM $(gib "$csize")  ($(awk -v c="$csize" -v b="$bsize" 'BEGIN{printf "%.1f%% of the BAM, saved %.2f GiB", 100*c/b, (b-c)/1073741824}'))"
-  echo "time: convert $(hms $((t1 - t0))), read back and compare $(hms $((t2 - t1)))"
+  echo "time: convert $([[ -n "$tconv" ]] && hms "$tconv" || echo "not recorded")$([[ $reused -eq 1 ]] && echo " (in an earlier run)"), read back and compare $(hms $((t2 - t1)))"
   echo "manifest: $manifest"
   echo "The source BAM was not touched."
 }
